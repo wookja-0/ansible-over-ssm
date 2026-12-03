@@ -1,0 +1,45 @@
+# Checks after a restart or reboot. Skipped in check mode because nothing was restarted.
+#   service            systemd unit (required)
+#   health_port        local port that must be listening (optional)
+#   health_url         local URL that must return 200 (optional)
+#   log_error_pattern  fail if the unit's journal since `since` matches (optional)
+#   since              journal start time, "YYYY-MM-DD HH:MM:SS" (optional, default 2 min ago)
+- name: Post-restart checks
+  when: not ansible_check_mode
+  block:
+    - name: Unit is active
+      ansible.builtin.systemd_service:
+        name: "{{ service }}"
+      register: unit
+      until: unit.status.ActiveState == 'active'
+      retries: 12
+      delay: 5
+
+    - name: Local port is listening
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ health_port }}"
+        timeout: 60
+      when: health_port is defined
+
+    - name: Health URL returns 200
+      ansible.builtin.uri:
+        url: "{{ health_url }}"
+        status_code: 200
+      register: health
+      until: health.status == 200
+      retries: 12
+      delay: 5
+      when: health_url is defined
+
+    - name: No errors in the journal since restart
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          journalctl -u {{ service }} --since '{{ since | default('2 min ago') }}' --no-pager
+          | grep -ciE '{{ log_error_pattern }}' || true
+        executable: /bin/bash
+      register: errors
+      changed_when: false
+      failed_when: errors.stdout | int > 0
+      when: log_error_pattern is defined

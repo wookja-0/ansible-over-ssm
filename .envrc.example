@@ -1,0 +1,9 @@
+# Copy to .envrc (direnv) or source it. .envrc is git-ignored.
+export AWS_PROFILE=dev
+export AWS_REGION=ap-northeast-2
+
+# From `terraform -chdir=terraform/core output`
+export ANSIBLE_SSM_BUCKET=ansible-ssm-transfer-123456789012
+
+# Every playbook stops before touching a host if the credentials belong to another account.
+export EXPECTED_AWS_ACCOUNT_ID=123456789012

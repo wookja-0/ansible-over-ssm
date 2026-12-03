@@ -1,0 +1,6 @@
+.envrc
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.retry

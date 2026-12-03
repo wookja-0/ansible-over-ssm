@@ -1,0 +1,4 @@
+offline: true
+# Playbooks that change hosts have no default target on purpose.
+extra_vars:
+  target: all

@@ -1,0 +1,13 @@
+# Every host is reached through SSM. Nothing listens on port 22.
+ansible_connection: amazon.aws.aws_ssm
+
+# Modules are uploaded here and the instance downloads them with a presigned URL.
+ansible_aws_ssm_bucket_name: "{{ lookup('ansible.builtin.env', 'ANSIBLE_SSM_BUCKET') }}"
+# Needed when the bucket and the instance are in different regions.
+ansible_aws_ssm_s3_addressing_style: virtual
+
+# Sessions start as ssm-user, which has passwordless sudo.
+ansible_become: true
+
+# Checked by playbooks/check_aws.yml before any host is touched.
+expected_account_id: "{{ lookup('ansible.builtin.env', 'EXPECTED_AWS_ACCOUNT_ID') }}"

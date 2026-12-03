@@ -1,0 +1,30 @@
+plugin: amazon.aws.aws_ec2
+regions:
+  - ap-northeast-2
+filters:
+  instance-state-name: running
+  # Only instances with a Role tag are managed. The operator IAM policy uses the same tag.
+  tag-key: Role
+
+# Name tags are not unique, so the host name is "<Name>_<instance-id>".
+hostnames:
+  - name: instance-id
+    prefix: tag:Name
+    separator: "_"
+
+# Role=web -> group role_web, Env=dev -> group env_dev
+keyed_groups:
+  - key: tags.Role
+    prefix: role
+  - key: tags.Env
+    prefix: env
+
+compose:
+  ansible_aws_ssm_instance_id: instance_id
+  ansible_aws_ssm_region: placement.region
+
+# run.sh refreshes this cache in a separate process and the real run only reads it.
+cache: true
+cache_plugin: ansible.builtin.jsonfile
+cache_connection: ~/.cache/ansible-over-ssm/inventory
+cache_timeout: 3600

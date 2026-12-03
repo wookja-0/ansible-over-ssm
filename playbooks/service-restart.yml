@@ -1,0 +1,43 @@
+# Restart a systemd service one host at a time. The next host starts only after the
+# previous one passes the health check. The first failure stops the whole run.
+#
+#   ./run.sh ansible-playbook playbooks/service-restart.yml -e target=role_web -e service=nginx \
+#     -e health_port=80 -e health_url=http://127.0.0.1/healthz --check
+#
+# Variables
+#   target             inventory group or host (required)
+#   service            systemd unit (required)
+#   batch              hosts per batch, default 1
+#   health_port        local port that must be listening after restart (optional)
+#   health_url         local URL that must return 200 (optional)
+#   log_error_pattern  fail if the unit's journal since restart matches this (optional)
+- name: Check AWS identity
+  ansible.builtin.import_playbook: check_aws.yml
+
+- name: Rolling restart
+  hosts: "{{ target }}"
+  serial: "{{ batch | default(1) }}"
+  max_fail_percentage: 0
+  gather_facts: false
+  tasks:
+    - name: Service variable is set
+      ansible.builtin.assert:
+        that: service is defined and service | length > 0
+        fail_msg: Pass -e service=<unit>
+        quiet: true
+
+    - name: Record restart time
+      ansible.builtin.command: date '+%Y-%m-%d %H:%M:%S'
+      register: restart_time
+      changed_when: false
+      check_mode: false
+
+    - name: Restart {{ service }}
+      ansible.builtin.systemd_service:
+        name: "{{ service }}"
+        state: restarted
+
+    - name: Health check
+      ansible.builtin.include_tasks: ../tasks/health_check.yml
+      vars:
+        since: "{{ restart_time.stdout }}"

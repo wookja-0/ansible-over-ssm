@@ -1,0 +1,25 @@
+# Reboot over SSM and wait until the host is back.
+#
+# The reboot is scheduled a few seconds out with systemd-run so the SSM command that
+# triggers it can return cleanly. A changed boot_id proves the host really rebooted,
+# instead of wait_for_connection succeeding before the instance went down.
+- name: Record boot id
+  ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
+  register: boot_before
+  changed_when: false
+
+- name: Schedule reboot in 5 seconds
+  ansible.builtin.command: systemd-run --on-active=5 --unit=ansible-reboot /bin/systemctl reboot
+  changed_when: true
+
+- name: Wait for the SSM agent to come back
+  ansible.builtin.wait_for_connection:
+    delay: 30
+    sleep: 10
+    timeout: "{{ reboot_timeout | default(600) }}"
+
+- name: Host rebooted
+  ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
+  register: boot_after
+  changed_when: false
+  failed_when: boot_after.stdout == boot_before.stdout

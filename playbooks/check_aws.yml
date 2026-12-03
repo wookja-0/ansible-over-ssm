@@ -1,0 +1,28 @@
+# Import this first in every playbook. It stops the run before any host is touched
+# when the transfer bucket is unset or the credentials belong to another account.
+- name: Check AWS identity
+  hosts: localhost
+  gather_facts: false
+  tags: [always]
+  vars:
+    ansible_connection: local
+    ansible_become: false
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  tasks:
+    - name: Required environment is set
+      ansible.builtin.assert:
+        that:
+          - expected_account_id | length > 0
+          - ansible_aws_ssm_bucket_name | length > 0
+        fail_msg: Set EXPECTED_AWS_ACCOUNT_ID and ANSIBLE_SSM_BUCKET (see .envrc.example)
+        quiet: true
+
+    - name: Read caller identity
+      amazon.aws.aws_caller_info:
+      register: caller
+
+    - name: Account matches EXPECTED_AWS_ACCOUNT_ID
+      ansible.builtin.assert:
+        that: caller.account == expected_account_id
+        fail_msg: "Credentials belong to {{ caller.account }}, expected {{ expected_account_id }}"
+        success_msg: "{{ caller.arn }}"

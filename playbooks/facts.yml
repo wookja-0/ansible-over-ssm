@@ -1,0 +1,38 @@
+# One line per host: OS, kernel, uptime, memory, root disk, pending reboot. Read-only.
+#
+#   ./run.sh ansible-playbook playbooks/facts.yml
+#   ./run.sh ansible-playbook playbooks/facts.yml -e target=role_web
+- name: Check AWS identity
+  ansible.builtin.import_playbook: check_aws.yml
+
+- name: Host summary
+  hosts: "{{ target | default('all') }}"
+  gather_facts: true
+  gather_subset: [min, hardware]
+  tasks:
+    - name: Check whether a reboot is pending
+      ansible.builtin.shell: |
+        if [ -f /var/run/reboot-required ]; then
+          echo yes
+        elif command -v apt-get >/dev/null 2>&1; then
+          echo no
+        elif dnf needs-restarting --help >/dev/null 2>&1; then
+          dnf -q needs-restarting -r >/dev/null 2>&1 && echo no || echo yes
+        else
+          echo unknown
+        fi
+      register: reboot_pending
+      changed_when: false
+
+    - name: Summary
+      vars:
+        root: "{{ ansible_facts.mounts | selectattr('mount', 'equalto', '/') | first }}"
+        root_used_pct: "{{ (100 - root.size_available / root.size_total * 100) | round(0) | int }}"
+      ansible.builtin.debug:
+        msg: >-
+          {{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}
+          | kernel {{ ansible_facts.kernel }}
+          | up {{ (ansible_facts.uptime_seconds / 86400) | round(1) }}d
+          | mem free {{ ansible_facts.memory_mb.nocache.free }}/{{ ansible_facts.memtotal_mb }} MB
+          | / {{ root_used_pct }}% used
+          | reboot pending: {{ reboot_pending.stdout }}

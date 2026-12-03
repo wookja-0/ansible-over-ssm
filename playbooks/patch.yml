@@ -1,0 +1,113 @@
+# Apply OS updates one host at a time and reboot only the hosts that need it.
+# Supports dnf (Amazon Linux 2023, RHEL family) and apt (Ubuntu, Debian).
+#
+#   ./run.sh ansible-playbook playbooks/patch.yml -e target=env_dev --check
+#   ./run.sh ansible-playbook playbooks/patch.yml -e target=env_dev -e service=nginx -e health_port=80
+#
+# Variables
+#   target          inventory group or host (required)
+#   batch           hosts per batch, default 1
+#   security_only   true (default): dnf --security / unattended-upgrade. false: everything
+#   allow_reboot    true (default). false: report hosts that need a reboot and leave them
+#   service, health_port, health_url, log_error_pattern
+#                   optional health check after the reboot (see tasks/health_check.yml)
+- name: Check AWS identity
+  ansible.builtin.import_playbook: check_aws.yml
+
+- name: Patch
+  hosts: "{{ target }}"
+  serial: "{{ batch | default(1) }}"
+  max_fail_percentage: 0
+  gather_facts: true
+  gather_subset: [min]
+  vars:
+    security_only: true
+    allow_reboot: true
+  tasks:
+    - name: Package manager is supported
+      ansible.builtin.assert:
+        that: ansible_facts.pkg_mgr in ['dnf', 'apt']
+        fail_msg: "Unsupported package manager: {{ ansible_facts.pkg_mgr }}"
+        quiet: true
+
+    - name: Kernel before
+      ansible.builtin.debug:
+        msg: "{{ ansible_facts.kernel }}"
+
+    # dnf
+    - name: Update packages (dnf)
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+        security: "{{ security_only | bool }}"
+        update_only: true
+      when: ansible_facts.pkg_mgr == 'dnf'
+
+    - name: Install needs-restarting (dnf)
+      ansible.builtin.dnf:
+        name: dnf-plugins-core
+        state: present
+      when: ansible_facts.pkg_mgr == 'dnf'
+
+    - name: Check whether a reboot is required (dnf)
+      ansible.builtin.command: dnf -q needs-restarting -r
+      register: dnf_reboot
+      changed_when: false
+      failed_when: dnf_reboot.rc not in [0, 1]
+      check_mode: false
+      when: ansible_facts.pkg_mgr == 'dnf'
+
+    # apt
+    - name: Refresh apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        lock_timeout: 300
+      changed_when: false
+      when: ansible_facts.pkg_mgr == 'apt'
+
+    - name: Security updates (apt, unattended-upgrade)
+      ansible.builtin.command: unattended-upgrade -v
+      register: unattended
+      changed_when: "'Packages that will be upgraded' in unattended.stdout"
+      when: ansible_facts.pkg_mgr == 'apt' and security_only | bool
+
+    - name: All updates (apt)
+      ansible.builtin.apt:
+        upgrade: safe
+        lock_timeout: 300
+      when: ansible_facts.pkg_mgr == 'apt' and not security_only | bool
+
+    - name: Check whether a reboot is required (apt)
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: apt_reboot
+      when: ansible_facts.pkg_mgr == 'apt'
+
+    - name: Decide
+      ansible.builtin.set_fact:
+        reboot_required: >-
+          {{ (ansible_facts.pkg_mgr == 'dnf' and dnf_reboot.rc | default(0) == 1)
+             or (ansible_facts.pkg_mgr == 'apt' and apt_reboot.stat.exists | default(false)) }}
+
+    - name: Reboot required, but allow_reboot=false
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} needs a reboot"
+      when: reboot_required | bool and not allow_reboot | bool
+
+    - name: Reboot
+      ansible.builtin.include_tasks: ../tasks/reboot.yml
+      when: reboot_required | bool and allow_reboot | bool and not ansible_check_mode
+
+    - name: Kernel after
+      ansible.builtin.command: uname -r
+      register: kernel_after
+      changed_when: false
+      check_mode: false
+
+    - name: Kernel after
+      ansible.builtin.debug:
+        msg: "{{ kernel_after.stdout }}"
+
+    - name: Health check
+      ansible.builtin.include_tasks: ../tasks/health_check.yml
+      when: service is defined
