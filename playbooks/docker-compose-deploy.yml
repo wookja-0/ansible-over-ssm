@@ -1,0 +1,124 @@
+# Deploy or update a Docker Compose app one host at a time. The compose file is a Jinja2
+# template, so an image tag passed with -e ends up in it. `up --wait` blocks until the
+# containers are running (or healthy, if they define a healthcheck), then the usual
+# health checks run.
+#
+# If the pull, the start or a health check fails, the previous compose file is put back,
+# the previous version is started again, and the run stops before the next host.
+#
+#   ./run.sh ansible-playbook playbooks/docker-compose-deploy.yml -e target=role_web \
+#     -e project=whoami -e src=files/compose/whoami/compose.yaml -e image_tag=v1.12 \
+#     -e health_url=http://127.0.0.1:8080/ --check --diff
+#
+# Variables
+#   target       inventory group or host (required)
+#   project      compose project name, files go to /opt/<project> (required)
+#   src          compose file, relative to the repo root or absolute (required)
+#   image_tag    anything else your template uses can be passed the same way (optional)
+#   wait_timeout seconds for `up --wait`, default 120
+#   batch, health_port, health_url   see tasks/health_check.yml
+- name: Check AWS identity
+  ansible.builtin.import_playbook: check_aws.yml
+
+- name: Deploy compose app
+  hosts: "{{ target }}"
+  serial: "{{ batch | default(1) }}"
+  max_fail_percentage: 0
+  gather_facts: false
+  vars:
+    src_path: "{{ src if src.startswith('/') else playbook_dir ~ '/../' ~ src }}"
+    project_dir: /opt/{{ project }}
+    wait_timeout: 120
+    # health_check.yml checks a systemd unit first
+    service: docker
+  tasks:
+    - name: Required variables are set
+      ansible.builtin.assert:
+        that:
+          - project is defined
+          - src is defined
+        fail_msg: Pass -e project=<name> -e src=<compose file>
+        quiet: true
+
+    - name: Project directory
+      ansible.builtin.file:
+        path: "{{ project_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Deploy
+      block:
+        - name: Write compose file
+          ansible.builtin.template:
+            src: "{{ src_path }}"
+            dest: "{{ project_dir }}/compose.yaml"
+            mode: "0644"
+            backup: true
+          register: written
+
+        - name: Pull images
+          ansible.builtin.command: docker compose --project-directory {{ project_dir }} pull --quiet
+          changed_when: false
+
+        - name: Start or update containers
+          ansible.builtin.command: >-
+            docker compose --project-directory {{ project_dir }}
+            up --detach --remove-orphans --wait --wait-timeout {{ wait_timeout }}
+          register: up
+          changed_when: up.stderr is search('Creat|Recreat|Start|Remov')
+
+        # Not a handler: a failed health check has to reach the rescue below.
+        - name: Health check  # noqa: no-handler
+          ansible.builtin.include_tasks: ../tasks/health_check.yml
+          when: up is changed
+
+        - name: Remove backup
+          ansible.builtin.file:
+            path: "{{ written.backup_file }}"
+            state: absent
+          when: written.backup_file is defined
+
+      rescue:
+        - name: Put the previous compose file back
+          ansible.builtin.copy:
+            src: "{{ written.backup_file }}"
+            dest: "{{ project_dir }}/compose.yaml"
+            remote_src: true
+            mode: preserve
+          when: written.backup_file is defined
+
+        - name: Remove backup after restoring it
+          ansible.builtin.file:
+            path: "{{ written.backup_file }}"
+            state: absent
+          when: written.backup_file is defined
+
+        - name: Start the previous version again
+          ansible.builtin.command: >-
+            docker compose --project-directory {{ project_dir }}
+            up --detach --remove-orphans --wait --wait-timeout {{ wait_timeout }}
+          changed_when: true
+          when: written.backup_file is defined and up is defined
+
+        - name: Remove the new compose file (first deploy)
+          ansible.builtin.file:
+            path: "{{ project_dir }}/compose.yaml"
+            state: absent
+          when: written is defined and written is changed and written.backup_file is not defined
+
+        - name: Stop here
+          ansible.builtin.fail:
+            msg: "Deploying {{ project }} failed. The previous compose file and version were restored."
+
+    - name: Running containers
+      ansible.builtin.command: >-
+        docker compose --project-directory {{ project_dir }}
+        ps --format '{% raw %}{{.Service}} {{.Image}} {{.Status}}{% endraw %}'
+      register: ps
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Running containers
+      ansible.builtin.debug:
+        msg: "{{ ps.stdout_lines }}"
+      when: not ansible_check_mode

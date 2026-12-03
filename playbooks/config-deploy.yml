@@ -1,0 +1,94 @@
+# Deploy one config file, check the whole config, reload the service. One host at a time.
+# If the check fails, the previous file is put back and the run stops.
+#
+#   ./run.sh ansible-playbook playbooks/config-deploy.yml -e target=role_web \
+#     -e src=files/nginx/healthz.conf -e dest=/etc/nginx/conf.d/healthz.conf \
+#     -e check_cmd='nginx -t' -e service=nginx -e health_url=http://127.0.0.1:8081/healthz --check --diff
+#
+# Variables
+#   target          inventory group or host (required)
+#   src             file to deploy, relative to the repo root or absolute. Rendered as a Jinja2 template (required)
+#   dest            path on the host (required)
+#   owner, group, mode   default root, root, 0644
+#   check_cmd       command that validates the full config once the file is in place (optional)
+#   service         unit to reload when the file changed (optional)
+#   reload_action   reloaded (default) or restarted
+#   batch, health_port, health_url, log_error_pattern   see tasks/health_check.yml
+- name: Check AWS identity
+  ansible.builtin.import_playbook: check_aws.yml
+
+- name: Deploy config
+  hosts: "{{ target }}"
+  serial: "{{ batch | default(1) }}"
+  max_fail_percentage: 0
+  gather_facts: false
+  vars:
+    src_path: "{{ src if src.startswith('/') else playbook_dir ~ '/../' ~ src }}"
+  tasks:
+    - name: Required variables are set
+      ansible.builtin.assert:
+        that:
+          - src is defined
+          - dest is defined
+        fail_msg: Pass -e src=<file> -e dest=<path on host>
+        quiet: true
+
+    - name: Write and check
+      block:
+        - name: Write file
+          ansible.builtin.template:
+            src: "{{ src_path }}"
+            dest: "{{ dest }}"
+            owner: "{{ owner | default('root') }}"
+            group: "{{ group | default('root') }}"
+            mode: "{{ mode | default('0644') }}"
+            backup: true
+          register: written
+
+        - name: Check the full config
+          ansible.builtin.command: "{{ check_cmd }}"
+          changed_when: false
+          when: check_cmd is defined and written is changed and not ansible_check_mode
+
+        # The backup sits next to dest. In an include directory that loads every file,
+        # it would be picked up as config, so it only lives until the check passes.
+        - name: Remove backup
+          ansible.builtin.file:
+            path: "{{ written.backup_file }}"
+            state: absent
+          when: written.backup_file is defined
+
+      rescue:
+        - name: Put the previous file back
+          ansible.builtin.copy:
+            src: "{{ written.backup_file }}"
+            dest: "{{ dest }}"
+            remote_src: true
+            mode: preserve
+          when: written.backup_file is defined
+
+        - name: Remove backup after restoring it
+          ansible.builtin.file:
+            path: "{{ written.backup_file }}"
+            state: absent
+          when: written.backup_file is defined
+
+        - name: Remove the new file (there was no previous one)
+          ansible.builtin.file:
+            path: "{{ dest }}"
+            state: absent
+          when: written is defined and written is changed and written.backup_file is not defined
+
+        - name: Stop here
+          ansible.builtin.fail:
+            msg: "Deploying {{ dest }} failed. The previous state was restored and the service was not reloaded."
+
+    - name: Reload service
+      ansible.builtin.systemd_service:
+        name: "{{ service }}"
+        state: "{{ reload_action | default('reloaded') }}"
+      when: service is defined and written is changed
+
+    - name: Health check
+      ansible.builtin.include_tasks: ../tasks/health_check.yml
+      when: service is defined and written is changed

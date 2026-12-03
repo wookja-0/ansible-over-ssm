@@ -1,0 +1,77 @@
+# Install Docker Engine and the compose v2 plugin from the distro packages.
+#   Amazon Linux 2023: `docker` from dnf. The compose plugin is not packaged, so it is
+#                      downloaded from GitHub releases and checked against its sha256 file.
+#   Ubuntu:            `docker.io` and `docker-compose-v2` from apt.
+#
+#   ./run.sh ansible-playbook playbooks/docker-install.yml -e target=role_web
+#
+# Variables
+#   target            inventory group or host (required)
+#   batch             hosts per batch, default 1
+#   compose_version   compose plugin version for Amazon Linux, default 5.8.1
+- name: Check AWS identity
+  ansible.builtin.import_playbook: check_aws.yml
+
+- name: Install Docker
+  hosts: "{{ target }}"
+  serial: "{{ batch | default(1) }}"
+  max_fail_percentage: 0
+  gather_facts: true
+  gather_subset: [min]
+  vars:
+    compose_version: 5.8.1
+    compose_release: https://github.com/docker/compose/releases/download/v{{ compose_version }}
+    compose_url: "{{ compose_release }}/docker-compose-linux-{{ ansible_facts.architecture }}"
+  tasks:
+    - name: Package manager is supported
+      ansible.builtin.assert:
+        that: ansible_facts.pkg_mgr in ['dnf', 'apt']
+        fail_msg: "Unsupported package manager: {{ ansible_facts.pkg_mgr }}"
+        quiet: true
+
+    - name: Install Docker (dnf)
+      ansible.builtin.dnf:
+        name: docker
+        state: present
+      when: ansible_facts.pkg_mgr == 'dnf'
+
+    - name: Compose plugin directory (dnf)
+      ansible.builtin.file:
+        path: /usr/local/lib/docker/cli-plugins
+        state: directory
+        mode: "0755"
+      when: ansible_facts.pkg_mgr == 'dnf'
+
+    - name: Install compose plugin (dnf)
+      ansible.builtin.get_url:
+        url: "{{ compose_url }}"
+        checksum: "sha256:{{ compose_url }}.sha256"
+        dest: /usr/local/lib/docker/cli-plugins/docker-compose
+        mode: "0755"
+      when: ansible_facts.pkg_mgr == 'dnf'
+
+    - name: Install Docker and compose plugin (apt)
+      ansible.builtin.apt:
+        name: [docker.io, docker-compose-v2]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 300
+      when: ansible_facts.pkg_mgr == 'apt'
+
+    - name: Docker is running and enabled
+      ansible.builtin.systemd_service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Versions
+      ansible.builtin.command: docker compose version --short
+      register: compose
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Versions
+      ansible.builtin.debug:
+        msg: "compose {{ compose.stdout }}"
+      when: not ansible_check_mode

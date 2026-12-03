@@ -14,9 +14,9 @@ hostnames:
 
 # Role=web -> group role_web, Env=dev -> group env_dev
 keyed_groups:
-  - key: tags.Role
+  - key: ec2_tags.Role
     prefix: role
-  - key: tags.Env
+  - key: ec2_tags.Env
     prefix: env
 
 compose:

@@ -1,0 +1,70 @@
+# Pull logs from hosts to collected/<host>-<time>.tar.gz on your machine.
+# Nothing on the host changes except a temporary archive that is removed afterwards.
+#
+#   ./run.sh ansible-playbook playbooks/collect-logs.yml -e target=role_web \
+#     -e '{"units": ["nginx"], "paths": ["/var/log/nginx/*.log"]}' -e "since='2 hours ago'"
+#
+# Variables
+#   target     inventory group or host (required)
+#   since      journal start, anything `journalctl --since` accepts. Default "1 hour ago"
+#   units      systemd units to export. Empty (default) exports the whole journal
+#   paths      files or globs to include as they are (optional)
+#   dest_dir   where archives land, default collected/ in the repo root
+- name: Check AWS identity
+  ansible.builtin.import_playbook: check_aws.yml
+
+- name: Collect logs
+  hosts: "{{ target }}"
+  gather_facts: false
+  vars:
+    since: 1 hour ago
+    units: []
+    paths: []
+    dest_dir: "{{ playbook_dir }}/../collected"
+  tasks:
+    - name: Timestamp for this run
+      ansible.builtin.set_fact:
+        stamp: "{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}"
+
+    - name: Collect and fetch
+      block:
+        - name: Make a working directory
+          ansible.builtin.tempfile:
+            state: directory
+            suffix: -logs
+          register: work
+
+        - name: Export the journal
+          ansible.builtin.shell: >-
+            journalctl --since '{{ since }}' --no-pager
+            {{ '-u ' ~ item if item else '' }}
+            > {{ work.path }}/journal{{ '-' ~ item if item else '' }}.log
+          loop: "{{ units if units | length > 0 else [''] }}"
+          changed_when: false
+
+        - name: Copy files
+          ansible.builtin.shell: >-
+            for f in {{ item }}; do [ -e "$f" ] && cp --parents "$f" {{ work.path }}/; done; true
+          loop: "{{ paths }}"
+          changed_when: false
+
+        # Creates an archive; the unarchive module only extracts.
+        - name: Archive  # noqa: command-instead-of-module
+          ansible.builtin.command: tar -czf {{ work.path }}.tar.gz -C {{ work.path }} .
+          changed_when: false
+
+        - name: Fetch
+          ansible.builtin.fetch:
+            src: "{{ work.path }}.tar.gz"
+            dest: "{{ dest_dir }}/{{ inventory_hostname }}-{{ stamp }}.tar.gz"
+            flat: true
+
+      always:
+        - name: Remove temporary files
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - "{{ work.path }}"
+            - "{{ work.path }}.tar.gz"
+          when: work.path is defined

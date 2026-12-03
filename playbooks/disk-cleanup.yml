@@ -1,0 +1,73 @@
+# Free disk space: old journal entries, the package manager cache and, if asked, unused
+# Docker data. Prints root disk usage before and after.
+#
+#   ./run.sh ansible-playbook playbooks/disk-cleanup.yml -e target=role_web
+#   ./run.sh ansible-playbook playbooks/disk-cleanup.yml -e target=role_web -e docker_prune=true
+#
+# Variables
+#   target               inventory group or host (required)
+#   batch                hosts per batch, default 1
+#   journal_keep         keep this much journal history, default 7d
+#   docker_prune         also remove stopped containers, unused images, networks and build cache. Default false
+#   docker_prune_until   only prune Docker objects older than this, default 168h
+- name: Check AWS identity
+  ansible.builtin.import_playbook: check_aws.yml
+
+- name: Disk cleanup
+  hosts: "{{ target }}"
+  serial: "{{ batch | default(1) }}"
+  max_fail_percentage: 0
+  gather_facts: true
+  gather_subset: [min]
+  vars:
+    journal_keep: 7d
+    docker_prune: false
+    docker_prune_until: 168h
+  tasks:
+    - name: Disk before
+      ansible.builtin.command: df -h --output=size,used,avail,pcent /
+      register: df_before
+      changed_when: false
+      check_mode: false
+
+    - name: Vacuum journal
+      ansible.builtin.command: journalctl --vacuum-time={{ journal_keep }}
+      register: vacuum
+      changed_when: "'freed 0B' not in vacuum.stderr"
+
+    - name: Clean package cache (dnf)
+      ansible.builtin.command: dnf clean all
+      changed_when: true
+      when: ansible_facts.pkg_mgr == 'dnf'
+
+    - name: Clean package cache (apt)
+      ansible.builtin.apt:
+        clean: true
+      when: ansible_facts.pkg_mgr == 'apt'
+
+    - name: Find docker
+      ansible.builtin.command: which docker
+      register: docker_bin
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: docker_prune | bool
+
+    - name: Prune Docker
+      ansible.builtin.command: docker system prune --all --force --filter until={{ docker_prune_until }}
+      register: prune
+      changed_when: "'Total reclaimed space: 0B' not in prune.stdout"
+      when: docker_prune | bool and docker_bin.rc == 0
+
+    - name: Disk after
+      ansible.builtin.command: df -h --output=size,used,avail,pcent /
+      register: df_after
+      changed_when: false
+      check_mode: false
+
+    - name: Result
+      ansible.builtin.debug:
+        msg:
+          - "before: {{ df_before.stdout_lines[1] | trim }}"
+          - "after:  {{ df_after.stdout_lines[1] | trim }}"
+          - "journal: {{ vacuum.stderr_lines | default([]) | last | default('skipped (check mode)') }}"

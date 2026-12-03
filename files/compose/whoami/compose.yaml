@@ -1,0 +1,8 @@
+# Example for playbooks/docker-compose-deploy.yml. Rendered as a Jinja2 template:
+# -e image_tag=v1.12 changes the image, everything else stays the same.
+services:
+  whoami:
+    image: traefik/whoami:{{ image_tag | default('v1.11') }}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
